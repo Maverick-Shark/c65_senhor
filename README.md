@@ -1,3 +1,15 @@
+# C65 for Chameleon96
+
+Use [the Chameleon96 build and memory map](CH96.md) on this branch.
+The board project is **C65_ch96.qpf**. It uses teiram's template submodule
+and the onboard 512 MiB DDR3L. Put a 128 KiB C65 system ROM in
+`/media/fat/games/C65/boot.rom`.
+
+The original Senhor project and upstream notes follow. The hardware results,
+SDRAM requirements and build command below refer to the original boards.
+
+---
+
 =(C65_Senhor notes)=-
 
 Tested: Working Video 720p, 1080p & Sound.

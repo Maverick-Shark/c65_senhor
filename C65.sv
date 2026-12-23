@@ -14,8 +14,20 @@
 
 module emu
 (
+`ifdef MISTER_CHAMELEON96
+	`include "template/sys/emu_ports.vh"
+`else
 	`include "sys/emu_ports.vh"
+`endif
 );
+
+`ifdef MISTER_CHAMELEON96
+// No FPGA-side SDRAM. Leave both optional PSRAM chips deselected.
+assign {SDRAM_DQ, SDRAM_A, SDRAM_BA, SDRAM_CLK, SDRAM_CKE, SDRAM_DQML, SDRAM_DQMH,
+        SDRAM_nWE, SDRAM_nCAS, SDRAM_nRAS, SDRAM_nCS} = 'Z;
+assign {PSRAM_CE_N, PSRAM2_CE_N} = 2'b11;
+assign {PSRAM_SCLK, PSRAM2_SCLK, PSRAM_SIO_OE, PSRAM2_SIO_OE, PSRAM_SIO_OUT, PSRAM2_SIO_OUT} = '0;
+`endif
 
 assign ADC_BUS  = 'Z;
 assign USER_OUT = '1;
@@ -57,7 +69,11 @@ localparam CONF_STR = {
 	"O[9:8],Stereo Mix,None,25%,50%,100%;",
 	"O[11:10],Keyboard Layout,US,UK,DE,Positional;",
 	"O[13:12],CPU Speed,3.5 MHz,8 MHz,Max (~30 MHz);",
+`ifdef MISTER_CHAMELEON96
+	"O[14],Expansion RAM,4MB (DDR3L),Off;",
+`else
 	"O[14],Expansion RAM,4MB (needs SDRAM),Off;",
+`endif
 	"O[16:15],Mouse,Port 2,Port 1,Off;",
 	"O[19],Swap Joysticks,No,Yes;",
 	"O[21:20],DMA Revision,F018B,F018A,F018 (9-byte lists);",
@@ -76,6 +92,7 @@ wire pll_locked;
 pll pll
 (
 	.refclk(CLK_50M),
+	.rst(1'b0),
 	.outclk_0(clk48),
 	.outclk_1(clk64),
 	.outclk_2(clk_sys),
@@ -107,10 +124,10 @@ pll_cfg pll_cfg
 
 // switch the PLL between the PAL (31.528 MHz) and NTSC (32.727 MHz) system clocks
 wire ntsc = status[2];
+reg ntscd = 0, ntscd2 = 0;
+reg [2:0] state = 0;
 
 always @(posedge CLK_50M) begin
-	reg ntscd = 0, ntscd2 = 0;
-	reg [2:0] state = 0;
 	reg ntsc_r;
 
 	cfg_write <= 0;
@@ -208,14 +225,19 @@ wire prg_download = ioctl_download && (ioctl_index[5:0] == 6'd2);
 wire drv_download = ioctl_download && (ioctl_index == 16'h0040 || ioctl_index[5:0] == 6'd3);
 
 
+wire rom_write = rom_download && ioctl_wr && (ioctl_addr[26:17] == 0);
 reg  rom_loaded = 0;
 reg  reset;
+reg [19:0] reset_cnt = '1;
 
 always @(posedge clk_sys) begin
-	reg [19:0] reset_cnt = '1;
 	reg        m65_ext_d;
 
+`ifdef MISTER_CHAMELEON96
+	if (rom_write) rom_loaded <= &ioctl_addr[16:0];
+`else
 	if (rom_download && ioctl_wr) rom_loaded <= 1;
+`endif
 
 	m65_ext_d <= status[17];
 
@@ -230,13 +252,28 @@ end
 // after about 3 s, the video chip runs on its own (the CPU stays in reset) and
 // c65_norom draws a message saying where the ROM goes.
 reg norom = 0;
+reg [26:0] norom_cnt = 0;
 always @(posedge clk_sys) begin
-	reg [26:0] norom_cnt = 0;
 	if (rom_loaded || !pll_locked) begin norom_cnt <= 0; norom <= 0; end
 	else if (norom_cnt != 27'd100_000_000) norom_cnt <= norom_cnt + 1'd1;
 	else norom <= 1;
 end
 
+// ------------------------------------------------------------------ memory
+wire        xram_req, xram_we;
+wire [23:0] xram_addr;
+wire  [7:0] xram_din;
+wire        drv_rom_req, rrom_req;
+wire [13:0] drv_rom_addr;
+wire [16:0] rrom_addr;
+
+`ifdef MISTER_CHAMELEON96
+wire [7:0] xram_dout, drv_rom_q, rrom_q;
+wire       xram_ack, drv_rom_ack, rrom_ack;
+wire       drv_rom_ok, c65_rom_ok;
+wire sdram_fitted = 1'b1;  // All external memory is provided by DDR3L or M10K.
+wire xram_present = !status[14];
+`else
 // ------------------------------------------------------------------ SDRAM module
 // The C65's expansion RAM (banks 6-15 and the 4 MB DMA region) lives in the
 // first 8 MB of the MiSTer SDRAM, the MEGA65 attic RAM in the next 8 MB, the
@@ -246,11 +283,10 @@ end
 // edge on ce / refresh, so every operation here is given 5 clk_sys periods.
 // Priority: 1541 ROM reads (the drive needs its byte within 1 us), refresh,
 // the ROM downloads, the C65 ROM restore, then the C65.
-wire        xram_req, xram_we;
-wire [23:0] xram_addr;
-wire  [7:0] xram_din, sdram_dout;
-reg   [7:0] xram_dout;
-reg         xram_ack;
+reg   [7:0] xram_dout, drv_rom_q, rrom_q;
+reg         xram_ack, drv_rom_ack = 0, rrom_ack = 0;
+reg         drv_rom_ok = 0, c65_rom_ok = 0;
+wire  [7:0] sdram_dout;
 reg         sd_ce = 0, sd_refresh = 0;
 
 // sdram_sz[15] is set when MiSTer reports the module size; without that
@@ -286,23 +322,10 @@ reg  [24:0] sd_a;
 reg         sd_we_r;
 reg   [7:0] sd_d;
 
-// 1541 ROM: read port for the drive, write port for the download
-wire        drv_rom_req;
-wire [13:0] drv_rom_addr;
-reg         drv_rom_ack = 0;
-reg   [7:0] drv_rom_q;
 reg         romw_pend = 0;
 reg  [24:0] romw_addr;
 reg   [7:0] romw_data;
-reg         drv_rom_ok = 0;      // a 1541 ROM has been loaded
-reg         c65_rom_ok = 0;      // the SDRAM holds a copy of the C65 ROM
 assign      ioctl_wait = (drv_download || rom_download) && romw_pend;
-
-// C65 ROM restore reads
-wire        rrom_req;
-wire [16:0] rrom_addr;
-reg         rrom_ack = 0;
-reg   [7:0] rrom_q;
 
 always @(posedge clk_sys) begin
 	reg [1:0] st = 0;          // 0 idle, 1 access, 2 refresh, 3 recover
@@ -371,6 +394,7 @@ always @(posedge clk_sys) begin
 	endcase
 
 end
+`endif
 
 // ------------------------------------------------------------------ core
 wire        ce_pix;
@@ -383,26 +407,49 @@ wire [17:0] audio_l, audio_r;
 wire        drive_led;
 
 // ------------------------------------------------------------------ core switch
+wire [1:0] core_req;
+wire [28:0] eth_ddr_addr;
+wire        eth_ddr_rd, eth_ddr_we;
+wire [63:0] eth_ddr_din;
+wire  [7:0] eth_ddr_be;
+wire        eth_ddr_busy, eth_ddr_ready;
+
+assign DDRAM_CLK      = clk_sys;
+assign DDRAM_BURSTCNT = 8'd1;
+
+`ifdef MISTER_CHAMELEON96
+ch96_memory memory (
+	.clk(clk_sys), .reset(reset),
+	.rom_write(rom_write), .drv_write(drv_download && ioctl_wr),
+	.ioctl_addr(ioctl_addr), .ioctl_data(ioctl_dout), .ioctl_wait(ioctl_wait),
+	.rom_valid(c65_rom_ok), .drv_valid(drv_rom_ok),
+	.drv_req(drv_rom_req), .drv_addr(drv_rom_addr), .drv_ack(drv_rom_ack), .drv_q(drv_rom_q),
+	.rrom_req(rrom_req), .rrom_addr(rrom_addr), .rrom_ack(rrom_ack), .rrom_q(rrom_q),
+	.xram_req(xram_req), .xram_we(xram_we), .xram_addr(xram_addr),
+	.xram_din(xram_din), .xram_ack(xram_ack), .xram_dout(xram_dout),
+	.core_req(core_req),
+	.eth_addr(eth_ddr_addr), .eth_rd(eth_ddr_rd), .eth_we(eth_ddr_we),
+	.eth_din(eth_ddr_din), .eth_be(eth_ddr_be), .eth_busy(eth_ddr_busy), .eth_ready(eth_ddr_ready),
+	.ddr_addr(DDRAM_ADDR), .ddr_rd(DDRAM_RD), .ddr_we(DDRAM_WE),
+	.ddr_din(DDRAM_DIN), .ddr_be(DDRAM_BE), .ddr_busy(DDRAM_BUSY),
+	.ddr_dout(DDRAM_DOUT), .ddr_ready(DDRAM_DOUT_READY)
+);
+`else
 // GO64 / GO128 (core_req from the core) can load the MiSTer C64 or C128 core.
 // A core cannot ask the MiSTer for another core, so the request goes into DDR
 // at ARM address 0x3FFFF800 ("C65GO", the target 64 / 128, a sequence number),
 // where scripts/mister/c65_core_switch.sh, running on the MiSTer, picks it up
 // and loads the core.
-wire [1:0] core_req;
 reg        req_we = 1'b0;
 reg  [7:0] req_tgt, req_seq = 8'd0;
 
 // The DDR port is shared with the MEGA65 Ethernet controller (its buffers at
 // 0x3FF00000, see rtl/m65_eth.sv); the switch request takes it between two of
 // the controller's accesses, which meanwhile sees the port busy.
-wire [28:0] eth_ddr_addr;
-wire        eth_ddr_rd, eth_ddr_we;
-wire [63:0] eth_ddr_din;
-wire  [7:0] eth_ddr_be;
 reg         sw_own = 1'b0;
 
-assign DDRAM_CLK      = clk_sys;
-assign DDRAM_BURSTCNT = 8'd1;
+assign eth_ddr_busy   = DDRAM_BUSY || sw_own;
+assign eth_ddr_ready  = DDRAM_DOUT_READY;
 assign DDRAM_ADDR     = sw_own ? 29'h7FFFF00 : eth_ddr_addr;
 assign DDRAM_BE       = sw_own ? 8'hFF : eth_ddr_be;
 assign DDRAM_RD       = !sw_own && eth_ddr_rd;
@@ -418,6 +465,7 @@ always @(posedge clk_sys) begin
 		req_we  <= 1'b1;
 	end
 end
+`endif
 
 // joystick_n: [4] fire, [3] up, [2] down, [1] left, [0] right
 wire [4:0] joy_a = {joystick_0[4], joystick_0[0], joystick_0[1], joystick_0[2], joystick_0[3]};
@@ -433,7 +481,7 @@ assign sd_blk_cnt[3] = 6'd1;
 
 // ------------------------------------------------------------------ 1541 on the IEC bus
 // Unit 10 (8 is the internal drive, 9 the 1565).  Held in reset until a 1541
-// ROM has been loaded (boot1.rom or OSD), which needs the SDRAM module.
+// ROM has been loaded (boot1.rom or OSD).
 wire iec_atn, iec_clk, iec_data;          // the C65's side, 1 = released
 wire drv_iec_clk, drv_iec_data;
 wire drv_led;
@@ -492,7 +540,7 @@ c65_core core
 
 	.ld_addr(ioctl_addr[16:0]),
 	.ld_data(ioctl_dout),
-	.ld_wr(rom_download && ioctl_wr && (ioctl_addr[26:17] == 0)),
+	.ld_wr(rom_write),
 	.rom_backup(c65_rom_ok), .rrom_req(rrom_req), .rrom_addr(rrom_addr), .rrom_q(rrom_q), .rrom_ack(rrom_ack),
 	.prg_dl(prg_download), .prg_wr(prg_download && ioctl_wr), .prg_ofs(ioctl_addr[15:0]), .prg_byte(ioctl_dout),
 
@@ -544,8 +592,8 @@ c65_core core
 	.xram_ack(xram_ack),
 
 	.eth_ddr_addr(eth_ddr_addr), .eth_ddr_rd(eth_ddr_rd), .eth_ddr_we(eth_ddr_we),
-	.eth_ddr_din(eth_ddr_din), .eth_ddr_be(eth_ddr_be), .eth_ddr_busy(DDRAM_BUSY || sw_own),
-	.eth_ddr_dout(DDRAM_DOUT), .eth_ddr_dout_ready(DDRAM_DOUT_READY),
+	.eth_ddr_din(eth_ddr_din), .eth_ddr_be(eth_ddr_be), .eth_ddr_busy(eth_ddr_busy),
+	.eth_ddr_dout(DDRAM_DOUT), .eth_ddr_dout_ready(eth_ddr_ready),
 
 	.dbg_pc(), .dbg_sync(), .dbg_op(), .dbg_a(), .dbg_x(), .dbg_y(), .dbg_z(), .dbg_b(), .dbg_p(), .dbg_sp()
 );

@@ -4,8 +4,8 @@
 # go.d81, which POKE 55037,67 and then 55038 with 128 or 64).
 #
 # A core cannot ask the MiSTer for another core, so the C65 core writes the
-# request into DDR memory at 0x3FFFF800 and this script, running in the
-# background while the C65 core is loaded, picks it up and loads the core.
+# request into DDR (0x191FF800 on Chameleon96, 0x3FFFF800 on MiSTer).
+# This script picks up the request while the C65 core is loaded.
 #
 # Install: copy this file to /media/fat/Scripts and run it once from the
 # Scripts menu.  It copies itself to /media/fat/linux, adds a line to
@@ -13,7 +13,7 @@
 # Running it again restarts it; "c65_core_switch.sh remove" takes it out again.
 #
 # Which core: the newest _Computer/C64_*.rbf / C128_*.rbf (by the date in the
-# name).  To pick one, put for example
+# name, with the _ch96 suffix on Chameleon96). To pick one, put for example
 #     C64_CORE=/media/fat/_Computer/C64_20260823.rbf
 #     C128_CORE=/media/fat/_Computer/C128_20260830.rbf
 # into /media/fat/linux/c65_core_switch.conf.
@@ -22,7 +22,7 @@ SELF=/media/fat/linux/c65_core_switch.sh
 CONF=/media/fat/linux/c65_core_switch.conf
 STARTUP=/media/fat/linux/user-startup.sh
 LINE='[ -x /media/fat/linux/c65_core_switch.sh ] && /media/fat/linux/c65_core_switch.sh daemon &'
-MAGIC=0x47353643        # "C65G" at 0x3FFFF800, then "O", the target (64 / 128), a sequence number
+MAGIC=0x47353643        # "C65G", then "O", target (64 / 128), sequence number
 
 stop_daemon() {
 	for p in $(ps | grep "c65_core_switch.sh daemon" | grep -v grep | awk '{print $1}'); do
@@ -56,20 +56,31 @@ remove)
 	;;
 esac
 
-# newest core for a name prefix (C64 / C128), by the _YYYYMMDD in the file name
+# Match the FPGA mailbox and RBF naming convention for this board.
+if grep -iq 'chameleon96' /proc/device-tree/model 2>/dev/null; then
+	MAILBOX=0x191FF800
+	SUFFIX=_ch96
+else
+	MAILBOX=0x3FFFF800
+	SUFFIX=
+fi
+PAYLOAD=$((MAILBOX + 4))
+
 newest() {
-	ls /media/fat/_Computer/"$1"_*.rbf 2>/dev/null |
-		sed -n 's/^\(.*_\([0-9]\{8\}\)\.rbf\)$/\2 \1/p' | sort -r | head -n 1 | cut -d' ' -f2-
+	for file in /media/fat/_Computer/"$1"_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]"$SUFFIX".rbf; do
+		[ -f "$file" ] && printf '%s\n' "$file"
+	done | sort -r | head -n 1
 }
 
 while :; do
 	sleep 1
 	[ "$(cat /tmp/CORENAME 2>/dev/null)" = "C65" ] || continue
-	w=$(devmem 0x3FFFF800 32 2>/dev/null) || continue
+	w=$(devmem "$MAILBOX" 32 2>/dev/null) || continue
 	[ $((w)) -eq $((MAGIC)) ] || continue
-	t=$(devmem 0x3FFFF804 32)
-	devmem 0x3FFFF800 32 0
-	devmem 0x3FFFF804 32 0
+	t=$(devmem "$PAYLOAD" 32 2>/dev/null) || continue
+	[ $((t & 255)) -eq 79 ] || continue  # "O"
+	devmem "$MAILBOX" 32 0
+	devmem "$PAYLOAD" 32 0
 	C64_CORE=""; C128_CORE=""
 	[ -f "$CONF" ] && . "$CONF"
 	case $(( (t >> 8) & 255 )) in
